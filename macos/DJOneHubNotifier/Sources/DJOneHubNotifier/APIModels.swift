@@ -410,6 +410,19 @@ struct CellularPolicyStatus: Codable, Sendable {
     }
 }
 
+struct ProxyGuardStatus: Codable, Sendable {
+    let enabled: Bool
+    let supported: Bool
+    let lastEvent: String?
+    let lastRepair: String?
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, supported
+        case lastEvent = "last_event"
+        case lastRepair = "last_repair"
+    }
+}
+
 struct NetworkTrafficSnapshot: Codable, Sendable {
     let available: Bool
     let interface: String?
@@ -544,6 +557,14 @@ extension DJOneHubAPI {
 
     func setCellularPolicy(forceOff: Bool) async throws -> CellularPolicyStatus {
         try await postDecoded(path: "api/network/cellular-policy", body: ["force_off": forceOff])
+    }
+
+    func proxyGuard() async throws -> ProxyGuardStatus {
+        try await get(path: "api/network/proxy-guard")
+    }
+
+    func setProxyGuard(enabled: Bool) async throws -> ProxyGuardStatus {
+        try await postDecoded(path: "api/network/proxy-guard", body: ["enabled": enabled])
     }
 
     func check4GRoute() async throws -> NetworkCheckResult {

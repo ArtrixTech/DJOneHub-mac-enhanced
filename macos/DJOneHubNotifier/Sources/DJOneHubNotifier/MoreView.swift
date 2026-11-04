@@ -9,6 +9,7 @@ struct MoreView: View {
     @State private var modem: ModemStatus?
     @State private var traffic: NetworkTrafficSnapshot?
     @State private var policy: CellularPolicyStatus?
+    @State private var proxyGuard: ProxyGuardStatus?
     @State private var usbProfile: USBProfileStatus?
     @State private var esim: ESIMOverview?
     @State private var esimHealth: ESIMHealth?
@@ -77,6 +78,14 @@ struct MoreView: View {
                     subtitle: L10n.t("关闭后强制禁止 Mac 使用 4G；短信和来电监控不受影响"),
                     isOn: cellularBinding
                 )
+                if proxyGuard?.supported == true {
+                    Divider().padding(.leading, 14)
+                    SettingToggleRow(
+                        title: L10n.t("切换网络时修复代理 TUN"),
+                        subtitle: L10n.t("Wi-Fi 与 4G 切换后，若 Clash 类代理仍卡在旧网卡，自动重启其 TUN"),
+                        isOn: proxyGuardBinding
+                    )
+                }
                 Divider().padding(.leading, 14)
                 GPSPanel()
                 Divider().padding(.leading, 14)
@@ -482,12 +491,32 @@ struct MoreView: View {
         )
     }
 
+    private var proxyGuardBinding: Binding<Bool> {
+        Binding(
+            get: { proxyGuard?.enabled ?? true },
+            set: { enabled in
+                guard !busy else { return }
+                busy = true
+                Task {
+                    defer { busy = false }
+                    do {
+                        proxyGuard = try await calls.apiClient.setProxyGuard(enabled: enabled)
+                        message = enabled ? L10n.t("已开启代理 TUN 修复") : L10n.t("已关闭代理 TUN 修复")
+                    } catch {
+                        message = error.localizedDescription
+                    }
+                }
+            }
+        )
+    }
+
     private func refreshAll() async {
         busy = true
         defer { busy = false }
         async let m: ModemStatus? = try? calls.apiClient.modemStatus()
         async let t: NetworkTrafficSnapshot? = try? calls.apiClient.networkTraffic()
         async let p: CellularPolicyStatus? = try? calls.apiClient.cellularPolicy()
+        async let g: ProxyGuardStatus? = try? calls.apiClient.proxyGuard()
         async let u: USBProfileStatus? = try? calls.apiClient.usbProfile()
         async let e: ESIMOverview? = try? calls.apiClient.esimOverview()
         async let h: ESIMHealth? = try? calls.apiClient.esimHealth()
@@ -495,6 +524,7 @@ struct MoreView: View {
         modem = await m
         traffic = await t
         policy = await p
+        proxyGuard = await g
         usbProfile = await u
         esim = await e
         esimHealth = await h

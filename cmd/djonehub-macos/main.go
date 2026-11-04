@@ -175,6 +175,9 @@ type app struct {
 	ifaceMissingReboots       int
 	lastIfaceMissingReboot    time.Time
 	lastConsoleLocked         bool
+
+	// proxyGuard repairs proxy cores whose TUN stays on a dead interface.
+	proxyGuard *proxyGuard
 }
 
 type usbInterfaceStatus struct {
@@ -482,6 +485,12 @@ func serve(instance *app, listen string) {
 	defer stop()
 	if !instance.demo {
 		go instance.startCellularPolicyGuard(ctx)
+	}
+	if instance.proxyGuard == nil {
+		instance.proxyGuard = newProxyGuard()
+	}
+	if !instance.demo {
+		go instance.startProxyGuard(ctx)
 	}
 
 	if !instance.demo {
@@ -1129,6 +1138,8 @@ func (a *app) routes() http.Handler {
 	mux.HandleFunc("GET /api/network/traffic", a.networkTraffic)
 	mux.HandleFunc("GET /api/network/cellular-policy", a.getCellularPolicy)
 	mux.HandleFunc("POST /api/network/cellular-policy", a.setCellularPolicy)
+	mux.HandleFunc("GET /api/network/proxy-guard", a.getProxyGuard)
+	mux.HandleFunc("POST /api/network/proxy-guard", a.setProxyGuard)
 	mux.HandleFunc("POST /api/network/check-4g", a.check4GRoute)
 	mux.HandleFunc("POST /api/network/check-proxy", a.checkProxyRoute)
 	mux.HandleFunc("POST /api/network/usbnet", a.setUSBNetMode)
