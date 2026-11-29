@@ -49,7 +49,7 @@ cat > "$AGENTS/com.jamie.djonehub.plist" <<EOF
   <key>ThrottleInterval</key>
   <integer>5</integer>
   <key>ProcessType</key>
-  <string>Background</string>
+  <string>Standard</string>
   <key>StandardOutPath</key>
   <string>$HOME/Library/Logs/DJOneHub/launchd.log</string>
   <key>StandardErrorPath</key>

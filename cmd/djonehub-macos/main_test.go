@@ -32,6 +32,7 @@ func TestFilterCandidateATPorts(t *testing.T) {
 	darwin := filterCandidateATPorts([]string{
 		"/dev/cu.Bluetooth-Incoming-Port",
 		"/dev/cu.usbmodem2101",
+		"/dev/tty.usbmodem2101",
 		"/dev/cu.Quectel-AT",
 	}, "darwin")
 	if len(darwin) != 2 || darwin[0] != "/dev/cu.usbmodem2101" || darwin[1] != "/dev/cu.Quectel-AT" {

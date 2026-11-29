@@ -9,6 +9,7 @@ final class NotifierPanel {
     var appSettings: AppSettings?
     private var autoHideWorkItem: DispatchWorkItem?
     private var lastMeasuredSize: CGSize?
+    private var currentContent: PanelContent = .idle
 
     init() {
         panel = NSPanel(
@@ -36,6 +37,7 @@ final class NotifierPanel {
     ) {
         autoHideWorkItem?.cancel()
         lastMeasuredSize = nil
+        currentContent = content
         // 探测尺寸：给出最大宽度与充足高度，让 SwiftUI 按内容实际排版后再收敛到测量值。
         let probe: NSSize
         switch content {
@@ -105,7 +107,13 @@ final class NotifierPanel {
     func hide() {
         autoHideWorkItem?.cancel()
         autoHideWorkItem = nil
+        currentContent = .idle
         panel.orderOut(nil)
+    }
+
+    func hideIfError() {
+        guard currentContent.isError else { return }
+        hide()
     }
 
     func saveSnapshot(to url: URL) throws {

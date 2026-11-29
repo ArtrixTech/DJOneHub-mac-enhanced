@@ -479,7 +479,7 @@ func serve(instance *app, listen string) {
 	server := &http.Server{
 		Addr:              listen,
 		Handler:           instance.routes(),
-		ReadHeaderTimeout: 5 * time.Second,
+		ReadHeaderTimeout: 15 * time.Second,
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -587,6 +587,11 @@ func filterCandidateATPorts(ports []string, goos string) []string {
 			if strings.HasPrefix(name, "com") {
 				filtered = append(filtered, port)
 			}
+			continue
+		}
+		if goos == "darwin" && strings.HasPrefix(name, "/dev/tty.") {
+			// On macOS, /dev/tty.* dial-in devices duplicate /dev/cu.* and can
+			// block waiting for carrier detect during startup probing.
 			continue
 		}
 		if strings.Contains(name, "usbmodem") ||

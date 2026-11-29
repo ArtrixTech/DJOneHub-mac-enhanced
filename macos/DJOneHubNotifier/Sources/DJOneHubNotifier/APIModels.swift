@@ -185,6 +185,19 @@ private struct APIErrorPayload: Decodable {
 struct DJOneHubAPI: Sendable {
     let baseURL: URL
 
+    /// 专用本地回环会话：绕开系统代理、禁用磁盘缓存与 Cookie，并提高并发连接数，
+    /// 避免高 CPU/多路轮询下因连接排队或磁盘缓存锁引发假超时。
+    private static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.connectionProxyDictionary = [:]
+        config.waitsForConnectivity = false
+        config.httpMaximumConnectionsPerHost = 12
+        return URLSession(configuration: config)
+    }()
+
     private static let decoder: JSONDecoder = {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
@@ -207,8 +220,8 @@ struct DJOneHubAPI: Sendable {
         var request = URLRequest(url: baseURL.appending(path: "api/network/check-4g"))
         request.httpMethod = "POST"
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        request.timeoutInterval = 5
-        let (data, response) = try await URLSession.shared.data(for: request)
+        request.timeoutInterval = 8
+        let (data, response) = try await Self.session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw APIError.invalidResponse
         }
@@ -249,7 +262,8 @@ struct DJOneHubAPI: Sendable {
         var request = URLRequest(url: baseURL.appending(path: "api/calls/reject"))
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let (data, response) = try await URLSession.shared.data(for: request)
+        request.timeoutInterval = 8
+        let (data, response) = try await Self.session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw APIError.invalidResponse
         }
@@ -257,11 +271,11 @@ struct DJOneHubAPI: Sendable {
         return try Self.decoder.decode(RejectResponse.self, from: data)
     }
 
-    private func get<T: Decodable>(path: String) async throws -> T {
+    private func get<T: Decodable>(path: String, timeout: TimeInterval = 10) async throws -> T {
         var request = URLRequest(url: baseURL.appending(path: path))
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        request.timeoutInterval = 5
-        let (data, response) = try await URLSession.shared.data(for: request)
+        request.timeoutInterval = timeout
+        let (data, response) = try await Self.session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw APIError.invalidResponse
         }
@@ -327,7 +341,7 @@ extension DJOneHubAPI {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(["phone": phone, "message": message])
         request.timeoutInterval = 8
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await Self.session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw APIError.invalidResponse
         }
@@ -349,7 +363,7 @@ extension DJOneHubAPI {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(body)
         request.timeoutInterval = 8
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await Self.session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw APIError.invalidResponse
         }
@@ -361,8 +375,8 @@ extension DJOneHubAPI {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(body)
-        request.timeoutInterval = 5
-        let (data, response) = try await URLSession.shared.data(for: request)
+        request.timeoutInterval = 8
+        let (data, response) = try await Self.session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw APIError.invalidResponse
         }
@@ -372,7 +386,7 @@ extension DJOneHubAPI {
     private func postDecoded<Response: Decodable, Body: Encodable>(
         path: String,
         body: Body,
-        timeout: TimeInterval = 5,
+        timeout: TimeInterval = 8,
         unreadablePayloadMessage: String? = nil
     ) async throws -> Response {
         var request = URLRequest(url: baseURL.appending(path: path))
@@ -380,7 +394,7 @@ extension DJOneHubAPI {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(body)
         request.timeoutInterval = timeout
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await Self.session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw APIError.invalidResponse
         }

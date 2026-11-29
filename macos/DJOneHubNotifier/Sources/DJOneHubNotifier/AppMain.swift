@@ -35,6 +35,42 @@ enum SelfTest {
             timestamp: Date()
         )
         precondition(NotificationText.smsPreview(longMessage, limit: 8) == "第一行 第二行以…")
+
+        // OfflineMonitor 自检：
+        // 1. 高 CPU 引起的超时永不弹“DJOneHub 暂时离线”浮层，且不会因短时超时误杀重启。
+        var timeoutMonitor = OfflineMonitor()
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        for sec in stride(from: 0, through: 80, by: 10) {
+            let act = timeoutMonitor.recordFailure(isTimeout: true, at: t0.addingTimeInterval(Double(sec)))
+            precondition(!act.shouldShowBanner)
+            precondition(!act.shouldRestartServices)
+        }
+        let longTimeoutAct = timeoutMonitor.recordFailure(isTimeout: true, at: t0.addingTimeInterval(95))
+        precondition(longTimeoutAct.shouldEnsureServices && longTimeoutAct.shouldRestartServices)
+        precondition(!longTimeoutAct.shouldShowBanner)
+        // 重启冷却期内不再重复强杀
+        let cooldownAct = timeoutMonitor.recordFailure(isTimeout: true, at: t0.addingTimeInterval(150))
+        precondition(!cooldownAct.shouldRestartServices && !cooldownAct.shouldShowBanner)
+
+        // 2. 真正的连接拒绝：第 5 次先静默拉起，宽限期后仍离线才弹一次，并在冷却期内不重复弹。
+        var offlineMonitor = OfflineMonitor()
+        for idx in 1...4 {
+            let act = offlineMonitor.recordFailure(isTimeout: false, at: t0.addingTimeInterval(Double(idx)))
+            precondition(!act.shouldRestartServices && !act.shouldShowBanner)
+        }
+        let fifthAct = offlineMonitor.recordFailure(isTimeout: false, at: t0.addingTimeInterval(5))
+        precondition(fifthAct.shouldEnsureServices && fifthAct.shouldRestartServices)
+        precondition(!fifthAct.shouldShowBanner)
+        let stillOfflineAct = offlineMonitor.recordFailure(isTimeout: false, at: t0.addingTimeInterval(30))
+        precondition(!stillOfflineAct.shouldRestartServices)
+        precondition(stillOfflineAct.shouldShowBanner)
+        // 恢复一次再立刻失败，弹窗冷却期内不应反复轰炸
+        offlineMonitor.recordSuccess()
+        let flapAct = offlineMonitor.recordFailure(isTimeout: false, at: t0.addingTimeInterval(90))
+        precondition(!flapAct.shouldShowBanner)
+        precondition(OfflineMonitor.isTimeoutError(URLError(.timedOut)))
+        precondition(!OfflineMonitor.isTimeoutError(URLError(.cannotConnectToHost)))
+
         print("DJOneHubNotifier self-test passed")
     }
 }
@@ -71,7 +107,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var seenMessageIDs = Set<String>()
     private var initializedCalls = false
     private var initializedMessages = false
-    private var consecutiveErrors = 0
+    private var offlineMonitor = OfflineMonitor()
+    private var recoveryInFlight = false
     // URLSession may take longer than the timer interval while the module is
     // handling an AT command. Never let an older response overwrite a newer
     // incoming-call state and hide the panel.
@@ -100,46 +137,85 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// 完全退出会 bootout 后端与守护服务；重新打开应用时把缺失的
     /// LaunchAgent（~/Library/LaunchAgents/<label>.plist）重新引导回来。
+    /// 若旧版后端 plist 仍为 ProcessType=Background，顺手升级为 Standard 并重载，
+    /// 避免本机高 CPU 负载时被 macOS 后台节流饿死导致本地接口超时。
     /// notifier 自身不在此注册，避免手动打开时出现双实例。
     private func ensureModuleServices() async {
         let uid = getuid()
-        let agentsDir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/LaunchAgents", isDirectory: true)
-        for label in ["com.jamie.djonehub", "com.jamie.djonehub-wifi-sms-guard"] {
-            let plist = agentsDir.appendingPathComponent("\(label).plist")
-            guard FileManager.default.fileExists(atPath: plist.path) else { continue }
-            if Self.serviceIsLoaded(label, uid: uid) { continue }
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-            process.arguments = ["bootstrap", "gui/\(uid)", plist.path]
-            do {
-                try process.run()
-                process.waitUntilExit()
-            } catch {
-                // 忽略：轮询到离线时仍会再次尝试
+        await Task.detached(priority: .utility) {
+            let agentsDir = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/LaunchAgents", isDirectory: true)
+            for label in ["com.jamie.djonehub", "com.jamie.djonehub-wifi-sms-guard"] {
+                let plist = agentsDir.appendingPathComponent("\(label).plist")
+                guard FileManager.default.fileExists(atPath: plist.path) else { continue }
+                let upgraded = (label == "com.jamie.djonehub")
+                    && Self.upgradeBackendProcessTypeIfNeeded(at: plist)
+                let loaded = Self.serviceIsLoaded(label, uid: uid)
+                if upgraded && loaded {
+                    Self.runLaunchctl(["bootout", "gui/\(uid)/\(label)"])
+                    Self.runLaunchctl(["bootstrap", "gui/\(uid)", plist.path])
+                    continue
+                }
+                if loaded { continue }
+                Self.runLaunchctl(["bootstrap", "gui/\(uid)", plist.path])
             }
-        }
+        }.value
     }
 
     /// launchctl kickstart -k 强制重启已加载的后台服务，用于休眠唤醒后
     /// 重新初始化 4G 模块、DHCP 与路由策略，或救活挂死的后端进程。
     private func restartModuleServices() async {
         let uid = getuid()
-        for label in ["com.jamie.djonehub", "com.jamie.djonehub-wifi-sms-guard"] {
-            guard Self.serviceIsLoaded(label, uid: uid) else { continue }
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-            process.arguments = ["kickstart", "-k", "gui/\(uid)/\(label)"]
-            do {
-                try process.run()
-                process.waitUntilExit()
-            } catch {
-                // 忽略：服务不可用时，轮询到离线会再尝试拉起
+        await Task.detached(priority: .utility) {
+            for label in ["com.jamie.djonehub", "com.jamie.djonehub-wifi-sms-guard"] {
+                guard Self.serviceIsLoaded(label, uid: uid) else { continue }
+                Self.runLaunchctl(["kickstart", "-k", "gui/\(uid)/\(label)"])
             }
+        }.value
+    }
+
+    nonisolated private static func upgradeBackendProcessTypeIfNeeded(at plistURL: URL) -> Bool {
+        guard let data = try? Data(contentsOf: plistURL),
+              var plist = try? PropertyListSerialization.propertyList(
+                  from: data,
+                  options: .mutableContainersAndLeaves,
+                  format: nil
+              ) as? [String: Any],
+              (plist["ProcessType"] as? String) == "Background"
+        else {
+            return false
+        }
+        plist["ProcessType"] = "Standard"
+        guard let updated = try? PropertyListSerialization.data(
+            fromPropertyList: plist,
+            format: .xml,
+            options: 0
+        ) else {
+            return false
+        }
+        do {
+            try updated.write(to: plistURL, options: .atomic)
+            return true
+        } catch {
+            return false
         }
     }
 
-    private static func serviceIsLoaded(_ label: String, uid: uid_t) -> Bool {
+    nonisolated private static func runLaunchctl(_ arguments: [String]) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        process.arguments = arguments
+        process.standardOutput = Pipe()
+        process.standardError = Pipe()
+        do {
+            try process.run()
+            process.waitUntilExit()
+        } catch {
+            // 忽略：服务不可用时，后续轮询仍会再尝试
+        }
+    }
+
+    nonisolated private static func serviceIsLoaded(_ label: String, uid: uid_t) -> Bool {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
         process.arguments = ["print", "gui/\(uid)/\(label)"]
@@ -267,7 +343,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         do {
             let status = try await api.callStatus()
-            consecutiveErrors = 0
+            offlineMonitor.recordSuccess()
+            panel.hideIfError()
             let history = status.history ?? []
 
             if !initializedCalls {
@@ -312,10 +389,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             seenCallHistoryIDs.formUnion(history.map(\.id))
         } catch {
-            consecutiveErrors += 1
-            if consecutiveErrors == 5 {
-                await ensureModuleServices()
-                await restartModuleServices()
+            let action = offlineMonitor.recordFailure(
+                isTimeout: OfflineMonitor.isTimeoutError(error)
+            )
+            if (action.shouldEnsureServices || action.shouldRestartServices), !recoveryInFlight {
+                recoveryInFlight = true
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    defer { self.recoveryInFlight = false }
+                    if action.shouldEnsureServices {
+                        await self.ensureModuleServices()
+                    }
+                    if action.shouldRestartServices {
+                        await self.restartModuleServices()
+                    }
+                }
+            }
+            if action.shouldShowBanner {
                 panel.show(
                     .error(message: error.localizedDescription),
                     onReject: {},
@@ -332,7 +422,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Task { @MainActor in
             // 等 USB 设备重新枚举、网络栈稳定后再重启服务
             try? await Task.sleep(nanoseconds: 4_000_000_000)
-            consecutiveErrors = 0
+            offlineMonitor.noteServiceRestarted()
             await restartModuleServices()
             try? await Task.sleep(nanoseconds: 1_000_000_000)
             await pollCalls()
