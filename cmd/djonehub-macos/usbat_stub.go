@@ -40,3 +40,7 @@ func (u *usbAT) CommandWithPrompt(_ string, _ []byte, _ time.Duration) (string, 
 func (u *usbAT) Description() string {
 	return "USB AT (unavailable)"
 }
+
+func discoverDJIUSBDeviceNative() (*usbDeviceStatus, bool) {
+	return nil, false
+}

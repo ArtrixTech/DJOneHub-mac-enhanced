@@ -22,20 +22,39 @@ var scutilPrimaryInterface = regexp.MustCompile(`(?m)^\s*PrimaryInterface\s*:\s*
 
 // discoverPhysicalPrimaryInterface reads configd's primary interface, which
 // stays the physical NIC even when a TUN core installs its own routes.
+// Virtual/tunnel interfaces (e.g. ZeroTier feth*, utun*, bridge*) are ignored.
 func discoverPhysicalPrimaryInterface() string {
+	if iface, ok := discoverPrimaryIPv4InterfaceNative(); ok {
+		if !isPhysicalEgressInterface(iface) {
+			return ""
+		}
+		return iface
+	}
 	cmd := exec.Command("/usr/sbin/scutil")
 	cmd.Stdin = strings.NewReader("show State:/Network/Global/IPv4\n")
 	if out, err := cmd.Output(); err == nil {
 		if m := scutilPrimaryInterface.FindSubmatch(out); m != nil {
-			return string(m[1])
+			iface := string(m[1])
+			if !isPhysicalEgressInterface(iface) {
+				return ""
+			}
+			return iface
 		}
 		return ""
 	}
 	route := discoverMacDefaultRoute()
-	if strings.HasPrefix(route.Interface, "utun") {
+	if !isPhysicalEgressInterface(route.Interface) {
 		return ""
 	}
 	return route.Interface
+}
+
+func isPIDAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	err := unix.Kill(pid, 0)
+	return err == nil || err == unix.EPERM
 }
 
 // probePhysicalInterface dials well-known addresses with the socket bound to

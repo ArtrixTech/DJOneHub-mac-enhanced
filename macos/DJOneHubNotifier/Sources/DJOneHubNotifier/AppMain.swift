@@ -416,15 +416,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// 系统从休眠唤醒后，强制重启后台服务并立刻恢复轮询与菜单栏状态，
-    /// 避免 4G 模块/网络在唤醒后无法自动找回。
+    /// 系统从休眠唤醒后，先通过 /api/system/wake 通知后端软刷新 USB AT、DHCP 与代理 TUN，
+    /// 保留内存中的冷却状态、短信缓存及 TUN 恢复记录；仅在后端真正失联时才执行 kickstart 重启。
     @objc private func systemDidWake(_ notification: Notification) {
         Task { @MainActor in
-            // 等 USB 设备重新枚举、网络栈稳定后再重启服务
-            try? await Task.sleep(nanoseconds: 4_000_000_000)
-            offlineMonitor.noteServiceRestarted()
-            await restartModuleServices()
-            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            // 等 USB 设备重新枚举、网络栈初步就绪
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            do {
+                try await api.notifySystemWake()
+                offlineMonitor.recordSuccess()
+            } catch {
+                if !OfflineMonitor.isTimeoutError(error) {
+                    offlineMonitor.noteServiceRestarted()
+                    await ensureModuleServices()
+                    await restartModuleServices()
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                }
+            }
             await pollCalls()
             await pollMessages()
             await pollGPSStatus()

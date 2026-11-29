@@ -94,7 +94,9 @@ func (a *app) startCallPoller(ctx context.Context) {
 			return
 		case <-timer.C:
 			if err := a.pollCallOnce(); err != nil {
-				log.Printf("call poll failed: %v", err)
+				a.edgeLogger().LogError("call_poll", "call poll failed", err)
+			} else {
+				a.edgeLogger().Clear("call_poll", "call poll recovered")
 			}
 			timer.Reset(interval)
 		}

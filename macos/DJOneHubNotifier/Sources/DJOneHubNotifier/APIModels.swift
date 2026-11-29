@@ -340,7 +340,7 @@ extension DJOneHubAPI {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(["phone": phone, "message": message])
-        request.timeoutInterval = 8
+        request.timeoutInterval = 60
         let (data, response) = try await Self.session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw APIError.invalidResponse
@@ -349,20 +349,24 @@ extension DJOneHubAPI {
         return try Self.decoder.decode(SMSSendResult.self, from: data)
     }
 
-    private func patch<Body: Encodable>(path: String, body: Body) async throws {
-        try await send(method: "PATCH", path: path, body: body)
+    private func patch<Body: Encodable>(path: String, body: Body, timeout: TimeInterval = 12) async throws {
+        try await send(method: "PATCH", path: path, body: body, timeout: timeout)
     }
 
-    private func delete<Body: Encodable>(path: String, body: Body) async throws {
-        try await send(method: "DELETE", path: path, body: body)
+    private func put<Body: Encodable>(path: String, body: Body, timeout: TimeInterval = 15) async throws {
+        try await send(method: "PUT", path: path, body: body, timeout: timeout)
     }
 
-    private func send<Body: Encodable>(method: String, path: String, body: Body) async throws {
+    private func delete<Body: Encodable>(path: String, body: Body, timeout: TimeInterval = 30) async throws {
+        try await send(method: "DELETE", path: path, body: body, timeout: timeout)
+    }
+
+    private func send<Body: Encodable>(method: String, path: String, body: Body, timeout: TimeInterval = 10) async throws {
         var request = URLRequest(url: baseURL.appending(path: path))
         request.httpMethod = method
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(body)
-        request.timeoutInterval = 8
+        request.timeoutInterval = timeout
         let (data, response) = try await Self.session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw APIError.invalidResponse
@@ -370,17 +374,8 @@ extension DJOneHubAPI {
         try Self.requireSuccess(http, data: data)
     }
 
-    private func post<Body: Encodable>(path: String, body: Body) async throws {
-        var request = URLRequest(url: baseURL.appending(path: path))
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONEncoder().encode(body)
-        request.timeoutInterval = 8
-        let (data, response) = try await Self.session.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw APIError.invalidResponse
-        }
-        try Self.requireSuccess(http, data: data)
+    private func post<Body: Encodable>(path: String, body: Body, timeout: TimeInterval = 10) async throws {
+        try await send(method: "POST", path: path, body: body, timeout: timeout)
     }
 
     private func postDecoded<Response: Decodable, Body: Encodable>(
@@ -582,15 +577,19 @@ extension DJOneHubAPI {
     }
 
     func check4GRoute() async throws -> NetworkCheckResult {
-        try await postDecoded(path: "api/network/check-4g", body: EmptyBody())
+        try await postDecoded(path: "api/network/check-4g", body: EmptyBody(), timeout: 12)
     }
 
     func checkProxyRoute() async throws -> NetworkCheckResult {
-        try await postDecoded(path: "api/network/check-proxy", body: EmptyBody())
+        try await postDecoded(path: "api/network/check-proxy", body: EmptyBody(), timeout: 15)
     }
 
     func rebootModule() async throws {
-        try await post(path: "api/network/reboot-module", body: EmptyBody())
+        try await post(path: "api/network/reboot-module", body: EmptyBody(), timeout: 15)
+    }
+
+    func notifySystemWake() async throws {
+        try await post(path: "api/system/wake", body: EmptyBody(), timeout: 6)
     }
 
     func networkTraffic() async throws -> NetworkTrafficSnapshot {
@@ -598,47 +597,47 @@ extension DJOneHubAPI {
     }
 
     func usbProfile() async throws -> USBProfileStatus {
-        try await get(path: "api/usb/profile")
+        try await get(path: "api/usb/profile", timeout: 15)
     }
 
     func setUSBProfile(_ mode: String) async throws -> USBProfileStatus {
-        try await postDecoded(path: "api/usb/profile", body: ["mode": mode])
+        try await postDecoded(path: "api/usb/profile", body: ["mode": mode], timeout: 25)
     }
 
     func gpsStart() async throws -> GPSControlResponse {
-        try await postDecoded(path: "api/gps/start", body: EmptyBody())
+        try await postDecoded(path: "api/gps/start", body: EmptyBody(), timeout: 15)
     }
 
     func gpsStop() async throws -> GPSControlResponse {
-        try await postDecoded(path: "api/gps/stop", body: EmptyBody())
+        try await postDecoded(path: "api/gps/stop", body: EmptyBody(), timeout: 15)
     }
 
     func gpsRefresh() async throws -> GPSFixSummary {
-        try await postDecoded(path: "api/gps/refresh", body: EmptyBody())
+        try await postDecoded(path: "api/gps/refresh", body: EmptyBody(), timeout: 15)
     }
 
     func executeAT(_ command: String) async throws -> ATResult {
-        try await postDecoded(path: "api/at", body: ["command": command])
+        try await postDecoded(path: "api/at", body: ["command": command], timeout: 20)
     }
 
     func refreshSMS() async throws {
-        try await post(path: "api/sms/refresh", body: EmptyBody())
+        try await post(path: "api/sms/refresh", body: EmptyBody(), timeout: 25)
     }
 
     func clearModuleSMS() async throws {
-        try await post(path: "api/sms/clear-module", body: EmptyBody())
+        try await post(path: "api/sms/clear-module", body: EmptyBody(), timeout: 45)
     }
 
     func esimOverview() async throws -> ESIMOverview {
-        try await get(path: "api/esim")
+        try await get(path: "api/esim", timeout: 30)
     }
 
     func switchESIM(iccid: String) async throws -> ESIMSwitchResult {
-        try await postDecoded(path: "api/esim/switch", body: ["iccid": iccid])
+        try await postDecoded(path: "api/esim/switch", body: ["iccid": iccid], timeout: 60)
     }
 
     func esimHealth() async throws -> ESIMHealth {
-        try await get(path: "api/esim/health")
+        try await get(path: "api/esim/health", timeout: 25)
     }
 
     func esimNotes() async throws -> [String: ESIMNote] {
@@ -647,26 +646,27 @@ extension DJOneHubAPI {
     }
 
     func saveESIMNote(iccid: String, label: String, phone: String, tags: String) async throws {
-        try await post(
+        try await put(
             path: "api/esim/notes",
-            body: ["iccid": iccid, "label": label, "phone": phone, "tags": tags]
+            body: ["iccid": iccid, "label": label, "phone": phone, "tags": tags],
+            timeout: 15
         )
     }
 
     func renameESIMProfile(iccid: String, name: String) async throws {
-        try await patch(path: "api/esim/profile", body: ["iccid": iccid, "name": name])
+        try await patch(path: "api/esim/profile", body: ["iccid": iccid, "name": name], timeout: 30)
     }
 
     func deleteESIMProfile(iccid: String) async throws {
-        try await delete(path: "api/esim/profile", body: ["iccid": iccid])
+        try await delete(path: "api/esim/profile", body: ["iccid": iccid], timeout: 45)
     }
 
     func probeESIMPhonebook() async throws -> ESIMPhonebookProbe {
-        try await postDecoded(path: "api/esim/phonebook/probe", body: EmptyBody())
+        try await postDecoded(path: "api/esim/phonebook/probe", body: EmptyBody(), timeout: 25)
     }
 
     func networkDiagnostic() async throws -> NetworkDiagnostic {
-        try await get(path: "api/network")
+        try await get(path: "api/network", timeout: 25)
     }
 }
 
@@ -827,7 +827,8 @@ extension DJOneHubAPI {
                 "confirmation_code": confirmationCode,
                 "imei": imei,
                 "aid": aid,
-            ]
+            ],
+            timeout: 300
         )
     }
 }

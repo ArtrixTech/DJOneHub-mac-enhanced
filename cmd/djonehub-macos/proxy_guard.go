@@ -28,6 +28,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -36,16 +38,52 @@ import (
 )
 
 const (
-	proxyGuardPollInterval   = 2 * time.Second
-	proxyGuardSettleDelay    = 4 * time.Second
-	proxyGuardEpisodeTimeout = 60 * time.Second
-	proxyGuardToggleCooldown = 15 * time.Second
-	proxyGuardMaxToggles     = 2
-	proxyGuardFailThreshold  = 2
+	proxyGuardPollInterval      = 2 * time.Second
+	proxyGuardInterfaceDebounce = 2 * time.Second
+	proxyGuardSettleDelay       = 4 * time.Second
+	proxyGuardEpisodeTimeout    = 60 * time.Second
+	proxyGuardToggleCooldown    = 15 * time.Second
+	proxyGuardMaxToggles        = 2
+	proxyGuardFailThreshold     = 2
 	// Across episodes: a flapping Wi-Fi must not turn into repeated outages.
 	proxyGuardWindowToggles = 4
 	proxyGuardToggleWindow  = 10 * time.Minute
 )
+
+var nonPhysicalInterfacePrefixes = []string{
+	"utun", "feth", "bridge", "awdl", "llw", "lo", "gif", "stf",
+	"anpi", "ap", "ipsec", "ppp", "vmnet", "vmenet", "tailscale",
+}
+
+// isPhysicalEgressInterface filters out virtual, tunnel, loopback, and
+// peer-to-peer interfaces (notably ZeroTier's feth* tap pair) so transient
+// primary-interface fallbacks never trigger false TUN repair episodes.
+func isPhysicalEgressInterface(iface string) bool {
+	name := strings.ToLower(strings.TrimSpace(iface))
+	if name == "" {
+		return false
+	}
+	for _, prefix := range nonPhysicalInterfacePrefixes {
+		if strings.HasPrefix(name, prefix) {
+			return false
+		}
+	}
+	return true
+}
+
+var mihomoPartySockPID = regexp.MustCompile(`mihomo-party-\d+-(\d+)\.sock$`)
+
+func isStaleControllerSocket(unixPath string) bool {
+	m := mihomoPartySockPID.FindStringSubmatch(filepath.Base(unixPath))
+	if len(m) != 2 {
+		return false
+	}
+	pid, err := strconv.Atoi(m[1])
+	if err != nil || pid <= 0 {
+		return false
+	}
+	return !isPIDAlive(pid)
+}
 
 // Probe targets are literal IPs so a DNS failure inside the core cannot be
 // mistaken for a stuck interface binding. Both probes use the same hosts on
@@ -110,25 +148,43 @@ type proxyGuardEpisode struct {
 }
 
 type proxyGuard struct {
-	mu           sync.Mutex
-	settingsPath string
-	settings     proxyGuardSettings
-	loaded       bool
-	primary      string
-	episode      *proxyGuardEpisode
-	controllers  []proxyController
-	lastEvent    string
-	lastEventAt  time.Time
-	lastRepair   string
-	lastRepairAt time.Time
+	mu               sync.Mutex
+	settingsPath     string
+	statePath        string
+	settings         proxyGuardSettings
+	loaded           bool
+	primary          string
+	pendingPrimary   string
+	pendingPrimaryAt time.Time
+	episode          *proxyGuardEpisode
+	controllers      []proxyController
+	lastEvent        string
+	lastEventAt      time.Time
+	lastRepair       string
+	lastRepairAt     time.Time
 	// recentToggles limits toggles across episodes (proxyGuardToggleWindow).
 	recentToggles []time.Time
 	// tunOffByGuard holds controllers this guard turned TUN off on but could
-	// not confirm turned back on; every tick retries until they are on again.
+	// not confirm turned back on; persisted on disk and retried every tick
+	// until they are on again, even across daemon restarts.
 	tunOffByGuard map[string]proxyController
 }
 
 func newProxyGuard() *proxyGuard { return &proxyGuard{} }
+
+func (g *proxyGuard) resolvedStatePathLocked() string {
+	if g.statePath != "" {
+		return g.statePath
+	}
+	if g.settingsPath != "" {
+		return filepath.Join(filepath.Dir(g.settingsPath), "proxy-guard-state.json")
+	}
+	return ""
+}
+
+type proxyGuardPersistedState struct {
+	TunOffByGuard []proxyController `json:"tun_off_by_guard,omitempty"`
+}
 
 func (g *proxyGuard) loadLocked() error {
 	if g.loaded {
@@ -152,8 +208,67 @@ func (g *proxyGuard) loadLocked() error {
 		}
 	}
 	g.settings = settings
+	g.loadStateLocked()
 	g.loaded = true
 	return nil
+}
+
+func (g *proxyGuard) loadStateLocked() {
+	path := g.resolvedStatePathLocked()
+	if path == "" {
+		return
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || len(data) == 0 {
+		return
+	}
+	var persisted proxyGuardPersistedState
+	if err := json.Unmarshal(data, &persisted); err != nil {
+		log.Printf("proxy guard state parse failed (%s): %v", path, err)
+		return
+	}
+	if len(persisted.TunOffByGuard) == 0 {
+		return
+	}
+	if g.tunOffByGuard == nil {
+		g.tunOffByGuard = map[string]proxyController{}
+	}
+	for _, c := range persisted.TunOffByGuard {
+		if c.Unix != "" && isStaleControllerSocket(c.Unix) {
+			continue
+		}
+		g.tunOffByGuard[c.key()] = c
+	}
+	if len(g.tunOffByGuard) > 0 {
+		log.Printf("proxy guard: recovered %d pending TUN restore controller(s) from disk", len(g.tunOffByGuard))
+	}
+}
+
+func (g *proxyGuard) persistStateLocked() {
+	path := g.resolvedStatePathLocked()
+	if path == "" {
+		return
+	}
+	if len(g.tunOffByGuard) == 0 {
+		_ = os.Remove(path)
+		return
+	}
+	list := make([]proxyController, 0, len(g.tunOffByGuard))
+	for _, c := range g.tunOffByGuard {
+		list = append(list, c)
+	}
+	data, err := json.MarshalIndent(proxyGuardPersistedState{TunOffByGuard: list}, "", "  ")
+	if err != nil {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, path)
 }
 
 func (g *proxyGuard) persistLocked() error {
@@ -253,22 +368,42 @@ func (g *proxyGuard) tick(started *bool) {
 		return
 	}
 	enabled := g.settings.enabled()
-	if iface != g.primary {
-		previous := g.primary
+	now := time.Now()
+	if !*started {
 		g.primary = iface
-		// The first observation is the starting state, not a change. A change
-		// to "no interface" has nothing to repair yet; the later change to the
-		// next usable interface starts the episode.
-		if *started && iface != "" && enabled {
-			g.episode = &proxyGuardEpisode{
-				iface:      iface,
-				startedAt:  time.Now(),
-				failures:   map[string]int{},
-				toggles:    map[string]int{},
-				lastToggle: map[string]time.Time{},
-				healthy:    map[string]bool{},
+		g.pendingPrimary = ""
+		g.pendingPrimaryAt = time.Time{}
+	} else if iface == g.primary {
+		g.pendingPrimary = ""
+		g.pendingPrimaryAt = time.Time{}
+	} else if iface == "" {
+		// Lost all physical interfaces: clear current primary and abort any
+		// episode targeting the dead interface so we don't spin for 60s.
+		g.primary = ""
+		g.pendingPrimary = ""
+		g.pendingPrimaryAt = time.Time{}
+		g.episode = nil
+	} else {
+		// Debounce new physical interface briefly to ignore rapid flaps.
+		if g.pendingPrimary != iface {
+			g.pendingPrimary = iface
+			g.pendingPrimaryAt = now
+		} else if now.Sub(g.pendingPrimaryAt) >= proxyGuardInterfaceDebounce {
+			previous := g.primary
+			g.primary = iface
+			g.pendingPrimary = ""
+			g.pendingPrimaryAt = time.Time{}
+			if enabled {
+				g.episode = &proxyGuardEpisode{
+					iface:      iface,
+					startedAt:  now,
+					failures:   map[string]int{},
+					toggles:    map[string]int{},
+					lastToggle: map[string]time.Time{},
+					healthy:    map[string]bool{},
+				}
+				g.recordEventLocked("主网卡 %s → %s，检查代理内核", displayInterface(previous), iface)
 			}
-			g.recordEventLocked("主网卡 %s → %s，检查代理内核", displayInterface(previous), iface)
 		}
 	}
 	*started = true
@@ -281,6 +416,32 @@ func (g *proxyGuard) tick(started *bool) {
 	if episode != nil && enabled {
 		g.stepEpisode(episode)
 	}
+}
+
+// triggerWakeCheck starts a proxy verification episode after system wake
+// without requiring a full daemon restart.
+func (g *proxyGuard) triggerWakeCheck() {
+	iface := discoverPhysicalPrimaryInterface()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if err := g.loadLocked(); err != nil || !g.settings.enabled() || iface == "" {
+		return
+	}
+	g.primary = iface
+	g.pendingPrimary = ""
+	g.pendingPrimaryAt = time.Time{}
+	if g.episode != nil && g.episode.iface == iface {
+		return
+	}
+	g.episode = &proxyGuardEpisode{
+		iface:      iface,
+		startedAt:  time.Now(),
+		failures:   map[string]int{},
+		toggles:    map[string]int{},
+		lastToggle: map[string]time.Time{},
+		healthy:    map[string]bool{},
+	}
+	g.recordEventLocked("系统唤醒，检查代理内核在 %s 上的连接", iface)
 }
 
 func displayInterface(name string) string {
@@ -345,9 +506,12 @@ func (g *proxyGuard) stepEpisode(ep *proxyGuardEpisode) {
 		ep.toggles[k]++
 		ep.lastToggle[k] = time.Now()
 		ep.failures[k] = 0
+		// Write-ahead persist before turning TUN off so a crash or kill
+		// mid-toggle still recovers TUN on next startup.
+		g.markTunOff(c)
 		err = toggleCoreTun(c)
-		if err != nil {
-			g.markTunOff(c)
+		if err == nil {
+			g.clearTunOff(c)
 		}
 		g.recordRepair(c, ep.iface, err)
 	}
@@ -392,6 +556,20 @@ func (g *proxyGuard) markTunOff(c proxyController) {
 		g.tunOffByGuard = map[string]proxyController{}
 	}
 	g.tunOffByGuard[c.key()] = c
+	g.persistStateLocked()
+}
+
+func (g *proxyGuard) clearTunOff(c proxyController) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.tunOffByGuard == nil {
+		return
+	}
+	if _, ok := g.tunOffByGuard[c.key()]; !ok {
+		return
+	}
+	delete(g.tunOffByGuard, c.key())
+	g.persistStateLocked()
 }
 
 // restoreTunLeftOff re-enables TUN on cores where a toggle failed halfway.
@@ -404,6 +582,10 @@ func (g *proxyGuard) restoreTunLeftOff() {
 	}
 	g.mu.Unlock()
 	for _, c := range pending {
+		if c.Unix != "" && isStaleControllerSocket(c.Unix) {
+			g.clearTunOff(c)
+			continue
+		}
 		state, err := inspectProxyCore(c)
 		if err != nil {
 			continue // controller gone or restarting; retry next tick
@@ -418,6 +600,7 @@ func (g *proxyGuard) restoreTunLeftOff() {
 		}
 		g.mu.Lock()
 		delete(g.tunOffByGuard, c.key())
+		g.persistStateLocked()
 		g.lastRepair = fmt.Sprintf("已恢复 %s 的 TUN", c.label())
 		g.lastRepairAt = time.Now()
 		g.mu.Unlock()
@@ -779,6 +962,9 @@ func discoverProxyControllers(overrides []proxyGuardControllerOverride) []proxyC
 	seen := map[string]bool{}
 	unique := found[:0]
 	for _, c := range found {
+		if c.Unix != "" && isStaleControllerSocket(c.Unix) {
+			continue
+		}
 		if seen[c.key()] {
 			continue
 		}

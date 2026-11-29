@@ -12,6 +12,7 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -142,6 +143,18 @@ func usbATCandidates(handle *C.libusb_device_handle) ([]usbATCandidate, error) {
 	for _, intf := range interfaces {
 		altsettings := unsafe.Slice(intf.altsetting, int(intf.num_altsetting))
 		for _, alt := range altsettings {
+			// Skip non-AT USB classes so probing never tries to claim macOS
+			// kernel-owned CDC ECM (class 2/10), USB Audio (class 1), or ADB
+			// (class 255, subclass 66, protocol 1) interfaces.
+			class := byte(alt.bInterfaceClass)
+			subClass := byte(alt.bInterfaceSubClass)
+			proto := byte(alt.bInterfaceProtocol)
+			if class == 1 || class == 2 || class == 10 {
+				continue
+			}
+			if class == 255 && subClass == 66 && proto == 1 {
+				continue
+			}
 			var endpointIn, endpointOut byte
 			endpoints := unsafe.Slice(alt.endpoint, int(alt.bNumEndpoints))
 			for _, ep := range endpoints {
@@ -165,6 +178,17 @@ func usbATCandidates(handle *C.libusb_device_handle) ([]usbATCandidate, error) {
 			}
 		}
 	}
+	// Prefer interface 2 (the standard DJI/Quectel AT channel) first so we
+	// avoid sending AT probes to diag/NMEA endpoints unless needed.
+	sort.SliceStable(candidates, func(i, j int) bool {
+		if candidates[i].iface == 2 {
+			return true
+		}
+		if candidates[j].iface == 2 {
+			return false
+		}
+		return candidates[i].iface < candidates[j].iface
+	})
 	return candidates, nil
 }
 
@@ -237,7 +261,7 @@ func (u *usbAT) Command(cmd string, timeout time.Duration) (string, error) {
 	if len(chunks) == 0 {
 		return "", errors.New("USB AT command timed out without response")
 	}
-	return normalizeATResponse(strings.Join(chunks, "")), nil
+	return normalizeATResponse(strings.Join(chunks, "")), errors.New("USB AT command timed out before completion")
 }
 
 // CommandWithPrompt executes an AT command that enters an interactive input
@@ -324,10 +348,104 @@ func (u *usbAT) CommandWithPrompt(cmd string, followUp []byte, timeout time.Dura
 var errUSBTimeout = errors.New("usb timeout")
 
 func (u *usbAT) drainLocked() {
-	for {
-		if _, err := u.bulkReadLocked(u.endpointIn, 80*time.Millisecond); err != nil {
+	for i := 0; i < 12; i++ {
+		if _, err := u.bulkReadLocked(u.endpointIn, 10*time.Millisecond); err != nil {
 			return
 		}
+	}
+}
+
+var (
+	usbScanMu  sync.Mutex
+	usbScanCtx *C.libusb_context
+)
+
+// discoverDJIUSBDeviceNative enumerates supported DJI/Quectel USB modules via
+// libusb without spawning ioreg or opening/claiming any device handle.
+func discoverDJIUSBDeviceNative() (*usbDeviceStatus, bool) {
+	usbScanMu.Lock()
+	defer usbScanMu.Unlock()
+	if usbScanCtx == nil {
+		if rc := C.libusb_init(&usbScanCtx); rc != 0 {
+			return nil, false
+		}
+	}
+	var list **C.libusb_device
+	count := C.libusb_get_device_list(usbScanCtx, &list)
+	if count < 0 {
+		return nil, false
+	}
+	defer C.libusb_free_device_list(list, 1)
+
+	devices := unsafe.Slice(list, int(count))
+	for _, dev := range devices {
+		var desc C.struct_libusb_device_descriptor
+		if C.libusb_get_device_descriptor(dev, &desc) != 0 {
+			continue
+		}
+		vid := int(desc.idVendor)
+		pid := int(desc.idProduct)
+		if !isSupportedUSBModuleIdentity(vid, pid) {
+			continue
+		}
+		product, vendor := "DJI 4G Module", "DJI"
+		if vid == djiUSBVendorID && pid == djiUSBProductID {
+			product, vendor = "Baiwang", "BAIWANG"
+		} else if vid == quectelUSBVendorID && pid == quectelUSBProductID {
+			product, vendor = "EG25-G", "Quectel"
+		}
+		bus := uint32(C.libusb_get_bus_number(dev))
+		addr := uint32(C.libusb_get_device_address(dev))
+		status := &usbDeviceStatus{
+			Product:    product,
+			Vendor:     vendor,
+			VendorID:   fmt.Sprintf("%04x", vid),
+			ProductID:  fmt.Sprintf("%04x", pid),
+			LocationID: fmt.Sprintf("usb:%02x:%02x", bus, addr),
+			Speed:      libusbSpeedName(int(C.libusb_get_device_speed(dev))),
+			Mode:       "vendor-specific USB mode",
+		}
+		var config *C.struct_libusb_config_descriptor
+		if C.libusb_get_active_config_descriptor(dev, &config) == 0 && config != nil {
+			interfaces := unsafe.Slice(config._interface, int(config.bNumInterfaces))
+			for _, intf := range interfaces {
+				if intf.num_altsetting <= 0 {
+					continue
+				}
+				alt := unsafe.Slice(intf.altsetting, int(intf.num_altsetting))[0]
+				status.Interfaces = append(status.Interfaces, usbInterfaceStatus{
+					Number:    int(alt.bInterfaceNumber),
+					Class:     int(alt.bInterfaceClass),
+					Subclass:  int(alt.bInterfaceSubClass),
+					Protocol:  int(alt.bInterfaceProtocol),
+					Endpoints: int(alt.bNumEndpoints),
+				})
+			}
+			C.libusb_free_config_descriptor(config)
+		}
+		sort.SliceStable(status.Interfaces, func(i, j int) bool {
+			return status.Interfaces[i].Number < status.Interfaces[j].Number
+		})
+		if allVendorSpecific(status.Interfaces) {
+			status.Mode = "vendor-specific QMI/diagnostic mode"
+		}
+		return status, true
+	}
+	return nil, true
+}
+
+func libusbSpeedName(speed int) string {
+	switch speed {
+	case C.LIBUSB_SPEED_LOW:
+		return "low-speed"
+	case C.LIBUSB_SPEED_FULL:
+		return "full-speed"
+	case C.LIBUSB_SPEED_HIGH:
+		return "high-speed"
+	case C.LIBUSB_SPEED_SUPER, C.LIBUSB_SPEED_SUPER_PLUS:
+		return "super-speed"
+	default:
+		return ""
 	}
 }
 
