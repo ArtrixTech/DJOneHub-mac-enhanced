@@ -4,15 +4,19 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"testing"
 	"time"
 )
 
 func TestClearSMSCacheRemovesEveryCachedMessage(t *testing.T) {
-	a := &app{sms: []receivedSMS{
-		{Sender: "10086", Content: "first", Timestamp: time.Now()},
-		{Sender: "10010", Content: "second", Timestamp: time.Now()},
-	}}
+	a := &app{
+		smsStorePath: filepath.Join(t.TempDir(), "sms-cache.json"),
+		sms: []receivedSMS{
+			{Sender: "10086", Content: "first", Timestamp: time.Now()},
+			{Sender: "10010", Content: "second", Timestamp: time.Now()},
+		},
+	}
 
 	a.clearSMSCache()
 
