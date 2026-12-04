@@ -137,9 +137,14 @@ func (a *app) pollCallOnce() error {
 }
 
 // logModuleVoiceConfig 一次性记录模块的 USB 音频配置，便于排查通话无声。
+// 纯诊断读取：直接走当前 USB AT 句柄，超时或失败绝不触发 resetUSBATIfGone 拆桥。
 func (a *app) logModuleVoiceConfig() {
-	for _, cmd := range []string{`AT+QCFG="USBCFG"?`, "AT+QPCMV?", "AT+QDAI?"} {
-		resp, err := a.runATCommand(cmd, 3*time.Second)
+	dev := a.getUSBAT()
+	if dev == nil {
+		return
+	}
+	for _, cmd := range []string{`AT+QCFG="usbcfg"`, "AT+QPCMV?", "AT+QDAI?"} {
+		resp, err := dev.Command(cmd, 3*time.Second)
 		if err != nil {
 			log.Printf("voice usb diag: %s -> error: %v", cmd, err)
 			continue

@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -82,12 +83,13 @@ type app struct {
 	esimMu            sync.RWMutex
 	esim              *esim.Manager
 	esimSwitchAllowed bool
-	usbATMu           sync.RWMutex
-	usbAT             *usbAT
-	usbATOpenedAt     time.Time
-	usbATOpenInFlight bool
-	usbStaticStatus   usbStaticStatus
-	usbStaticValid    bool
+	usbATMu                  sync.RWMutex
+	usbAT                    *usbAT
+	usbATOpenedAt            time.Time
+	usbATOpenInFlight        bool
+	usbATConsecutiveTimeouts int
+	usbStaticStatus          usbStaticStatus
+	usbStaticValid           bool
 	port              string
 	demo              bool
 	webConsole        bool
@@ -174,7 +176,7 @@ type app struct {
 	lastNetworkCheck      time.Time
 	// dhcpFailRounds counts consecutive ensureCellularDHCP rounds in which the
 	// modem had a cellular IPv4 bearer but macOS still got no DHCP lease.
-	dhcpFailRounds int
+	dhcpFailRounds atomic.Int32
 	// ifaceMissingSince is when the cellular service's en* device was first
 	// seen absent (zero while present). ifaceMissingUnlockedSince is the same
 	// but only counts time with the screen unlocked; ifaceMissingReboots counts
@@ -876,6 +878,7 @@ func (a *app) pollSMSOnce() error {
 		a.setSMSPollStatus(err)
 		return err
 	}
+	a.noteUSBATSuccess()
 	newCount, total, persistErr := a.mergeSMSPersist(messages)
 	if persistErr != nil {
 		log.Printf("persist SMS cache failed (skipping ME auto cleanup to avoid data loss): %v", persistErr)
@@ -942,6 +945,7 @@ func (a *app) ensureUSBAT() error {
 	a.usbATMu.Lock()
 	a.usbAT = dev
 	a.usbATOpenedAt = now
+	a.usbATConsecutiveTimeouts = 0
 	a.usbStaticValid = false
 	a.usbStaticStatus = usbStaticStatus{}
 	a.usbATBackoffUntil = time.Time{}
@@ -961,7 +965,7 @@ func (a *app) ensureUSBAT() error {
 	// succeeds, rebuild the eSIM service that startup could not create, and run
 	// slow DHCP/voice routines asynchronously outside usbATOpenMu.
 	a.initUSBATESIMManager()
-	go a.ensureCellularDHCP()
+	go a.ensureCellularDHCPNonBlocking()
 	go a.kickModuleVoice()
 	return nil
 }
@@ -1058,17 +1062,35 @@ func (a *app) openUSBATWithTimeout() (*usbAT, error) {
 	}
 }
 
+func (a *app) noteUSBATSuccess() {
+	a.usbATMu.Lock()
+	a.usbATConsecutiveTimeouts = 0
+	a.usbATMu.Unlock()
+}
+
 func (a *app) resetUSBATIfGone(err error) {
 	if err == nil || a.getUSBAT() == nil {
 		return
 	}
-	text := strings.ToUpper(err.Error())
-	if !strings.Contains(text, "NO_DEVICE") &&
-		!strings.Contains(text, "NOT_FOUND") &&
-		!strings.Contains(text, "USB AT COMMAND TIMED OUT") {
-		return
+	a.usbATMu.RLock()
+	prevTimeouts := a.usbATConsecutiveTimeouts
+	a.usbATMu.RUnlock()
+
+	devicePresent := true
+	if strings.Contains(strings.ToUpper(err.Error()), "USB AT COMMAND TIMED OUT") {
+		devicePresent = a.currentUSBDevice() != nil
 	}
-	a.markUSBATDetached(err.Error())
+	action, nextTimeouts := classifyUSBATError(err, prevTimeouts, devicePresent)
+	switch action {
+	case usbATActionCountTimeout:
+		a.usbATMu.Lock()
+		a.usbATConsecutiveTimeouts = nextTimeouts
+		a.usbATMu.Unlock()
+		log.Printf("USB AT transient timeout (%d/%d), keeping bridge open: %v",
+			nextTimeouts, usbATTimeoutsBeforeDetach, err)
+	case usbATActionDetach:
+		a.markUSBATDetached(err.Error())
+	}
 }
 
 // markUSBATDetached clears state belonging to a physically removed module.
@@ -1078,6 +1100,7 @@ func (a *app) markUSBATDetached(reason string) {
 	oldDev := a.usbAT
 	a.usbAT = nil
 	a.usbATOpenedAt = time.Time{}
+	a.usbATConsecutiveTimeouts = 0
 	a.usbStaticValid = false
 	a.usbStaticStatus = usbStaticStatus{}
 	a.usbDevice = nil
@@ -1086,6 +1109,7 @@ func (a *app) markUSBATDetached(reason string) {
 	a.usbATBackoffUntil = time.Now().Add(2 * time.Second)
 	a.usbATBackoffErr = reason
 	a.usbATMu.Unlock()
+	a.dhcpFailRounds.Store(0)
 
 	if oldDev != nil {
 		log.Printf("USB AT bridge detached; waiting for a new enumeration: %s", reason)
@@ -1139,6 +1163,7 @@ func (a *app) signalRecoveryOnce() {
 		a.resetUSBATIfGone(err)
 		return
 	}
+	a.noteUSBATSuccess()
 	if !simReady {
 		if a.lostSignalCount > 0 {
 			a.lostSignalCount = 0
@@ -1431,6 +1456,7 @@ func (a *app) status(w http.ResponseWriter, _ *http.Request) {
 		if a.getUSBAT() != nil {
 			status, err := a.usbATStatus()
 			if err == nil {
+				a.noteUSBATSuccess()
 				writeJSON(w, http.StatusOK, status)
 				return
 			}
@@ -2048,6 +2074,8 @@ func (a *app) runATCommand(command string, timeout time.Duration) (string, error
 		response, err := dev.Command(command, timeout)
 		if err != nil {
 			a.resetUSBATIfGone(err)
+		} else {
+			a.noteUSBATSuccess()
 		}
 		return response, err
 	}
@@ -2420,6 +2448,19 @@ func renewMacNetworkServiceDHCP(name string) error {
 	return nil
 }
 
+// ensureCellularDHCPNonBlocking triggers ensureCellularDHCP only if no repair
+// round is already running, preventing queued back-to-back 30 s DHCP stalls.
+func (a *app) ensureCellularDHCPNonBlocking() {
+	if a.demo || a.modem != nil {
+		return
+	}
+	if !a.networkRepairMu.TryLock() {
+		return
+	}
+	defer a.networkRepairMu.Unlock()
+	a.ensureCellularDHCPLocked()
+}
+
 // ensureCellularDHCP renews DHCP on the DJI cellular network service when its
 // USB network interface has no usable IPv4 address. It runs after the USB AT
 // bridge reopens so a re-enumerated module regains its 4G fallback route
@@ -2430,6 +2471,10 @@ func (a *app) ensureCellularDHCP() {
 	}
 	a.networkRepairMu.Lock()
 	defer a.networkRepairMu.Unlock()
+	a.ensureCellularDHCPLocked()
+}
+
+func (a *app) ensureCellularDHCPLocked() {
 
 	services, err := discoverMacNetworkServices()
 	if err != nil {
@@ -2485,7 +2530,7 @@ func (a *app) ensureCellularDHCP() {
 	a.ifaceMissingUnlockedSince = time.Time{}
 	a.ifaceMissingReboots = 0
 	if _, err := readMacIPv4ServiceInfo(target); err == nil {
-		a.dhcpFailRounds = 0
+		a.dhcpFailRounds.Store(0)
 		return
 	}
 	log.Printf("cellular DHCP repair: %s has no IPv4 (%s)", target, describeMacInterface(device))
@@ -2498,7 +2543,7 @@ func (a *app) ensureCellularDHCP() {
 		info, waitErr := waitForMacIPv4Service(target, 15*time.Second)
 		if waitErr == nil {
 			log.Printf("cellular DHCP repair: %s -> %s", target, info.Address)
-			a.dhcpFailRounds = 0
+			a.dhcpFailRounds.Store(0)
 			return
 		}
 		log.Printf("cellular DHCP repair: attempt %d/2: %v", attempt, waitErr)
@@ -2537,9 +2582,8 @@ func (a *app) maybeRebootForStuckDHCP(target, usbnetResp string) {
 		return
 	}
 	if age := a.usbATAge(); age > 0 && age < stuckDHCPPostReconnectGrace {
-		log.Printf("cellular DHCP repair: USB AT reconnected %s ago (< %s grace); resetting DHCP failure count instead of rebooting",
+		log.Printf("cellular DHCP repair: USB AT reconnected %s ago (< %s grace); deferring stuck-DHCP escalation",
 			age.Round(time.Second), stuckDHCPPostReconnectGrace)
-		a.dhcpFailRounds = 0
 		return
 	}
 	pdpResp, err := dev.Command("AT+CGPADDR=1", 3*time.Second)
@@ -2547,12 +2591,12 @@ func (a *app) maybeRebootForStuckDHCP(target, usbnetResp string) {
 		return
 	}
 	if !modemBearerReadyForDHCP(usbnetResp, pdpResp) {
-		a.dhcpFailRounds = 0
+		a.dhcpFailRounds.Store(0)
 		return
 	}
-	a.dhcpFailRounds++
-	log.Printf("cellular DHCP repair: module bearer is up but DHCP failed %d/%d rounds", a.dhcpFailRounds, stuckDHCPRoundsBeforeReboot)
-	if a.dhcpFailRounds < stuckDHCPRoundsBeforeReboot {
+	rounds := int(a.dhcpFailRounds.Add(1))
+	log.Printf("cellular DHCP repair: module bearer is up but DHCP failed %d/%d rounds", rounds, stuckDHCPRoundsBeforeReboot)
+	if rounds < stuckDHCPRoundsBeforeReboot {
 		return
 	}
 	// A reboot under the lock screen (or when lock state is unknown / just
@@ -2568,7 +2612,7 @@ func (a *app) maybeRebootForStuckDHCP(target, usbnetResp string) {
 	// the AT round-trips (preventing killing a freshly recovered interface).
 	if info, err := readMacIPv4ServiceInfo(target); err == nil {
 		log.Printf("cellular DHCP repair: %s acquired %s right before reboot; aborting reboot", target, info.Address)
-		a.dhcpFailRounds = 0
+		a.dhcpFailRounds.Store(0)
 		return
 	}
 	a.recoveryMu.Lock()
@@ -2578,7 +2622,7 @@ func (a *app) maybeRebootForStuckDHCP(target, usbnetResp string) {
 		return
 	}
 	a.lastModemReboot = time.Now()
-	a.dhcpFailRounds = 0
+	a.dhcpFailRounds.Store(0)
 	log.Printf("cellular DHCP repair: module DHCP server stuck; rebooting module (AT+CFUN=1,1)")
 	_, _ = dev.Command("AT+CFUN=1,1", 3*time.Second)
 	a.markUSBATDetached("cellular DHCP repair reboot")
@@ -2660,11 +2704,15 @@ func (a *app) handleMissingCellularInterface(service, device string) {
 }
 
 // cellularInterfaceNeedsAttention reports whether the cellular adapter is
-// currently missing with the screen unlocked, so the recovery loop should
-// re-check now instead of waiting for the 60 s DHCP cadence.
+// currently missing or has an in-progress stuck-DHCP recovery with the screen
+// unlocked, so the recovery loop re-checks on the 8 s cadence instead of
+// waiting a full 60 s between rounds.
 func (a *app) cellularInterfaceNeedsAttention() bool {
 	locked, known, _ := a.updateConsoleLockState(time.Now())
-	return !a.ifaceMissingSince.IsZero() && known && !locked
+	if !known || locked {
+		return false
+	}
+	return !a.ifaceMissingSince.IsZero() || a.dhcpFailRounds.Load() > 0
 }
 
 func describeMacInterface(device string) string {
@@ -3027,7 +3075,7 @@ func (a *app) rebootModule(w http.ResponseWriter, _ *http.Request) {
 	a.recoveryMu.Lock()
 	a.lastModemReboot = time.Now()
 	a.recoveryMu.Unlock()
-	a.dhcpFailRounds = 0
+	a.dhcpFailRounds.Store(0)
 	a.markUSBATDetached("API module reboot")
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"accepted": true,

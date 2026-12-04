@@ -247,3 +247,35 @@ func TestParseUSBATExtraStatusFields(t *testing.T) {
 		t.Fatalf("APN = %q", got)
 	}
 }
+
+func TestClassifyUSBATErrorRequiresConsecutiveTimeouts(t *testing.T) {
+	timeoutErr := errors.New("USB AT command timed out before completion")
+	noDevErr := errors.New("USB bulk write: LIBUSB_ERROR_NO_DEVICE")
+
+	// First timeout while device is still present should count, not detach.
+	action, next := classifyUSBATError(timeoutErr, 0, true)
+	if action != usbATActionCountTimeout || next != 1 {
+		t.Fatalf("1st timeout = (%v, %d), want (countTimeout, 1)", action, next)
+	}
+	// Second consecutive timeout detaches.
+	action, next = classifyUSBATError(timeoutErr, 1, true)
+	if action != usbATActionDetach || next != 2 {
+		t.Fatalf("2nd timeout = (%v, %d), want (detach, 2)", action, next)
+	}
+	// Timeout when USB device disappeared detaches immediately.
+	action, _ = classifyUSBATError(timeoutErr, 0, false)
+	if action != usbATActionDetach {
+		t.Fatalf("timeout with device absent = %v, want detach", action)
+	}
+	// Physical NO_DEVICE detaches immediately.
+	action, _ = classifyUSBATError(noDevErr, 0, true)
+	if action != usbATActionDetach {
+		t.Fatalf("NO_DEVICE = %v, want detach", action)
+	}
+}
+
+func TestStuckDHCPGraceShortEnoughForFastRecovery(t *testing.T) {
+	if stuckDHCPPostReconnectGrace > 20*time.Second {
+		t.Fatalf("stuckDHCPPostReconnectGrace = %s, want <= 20s so 30s DHCP failure rounds are not discarded", stuckDHCPPostReconnectGrace)
+	}
+}

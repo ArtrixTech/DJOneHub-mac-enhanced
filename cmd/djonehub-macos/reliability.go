@@ -11,9 +11,17 @@ import (
 )
 
 const (
-	// Give a freshly reconnected module time to bring up its ECM interface and
-	// answer DHCP before counting failures toward a stuck-DHCP reboot.
-	stuckDHCPPostReconnectGrace = 60 * time.Second
+	// Give a freshly reconnected module a brief grace window to finish initial
+	// link bring-up before counting DHCP failures. Healthy plugs obtain a lease
+	// in 6–10 s and each ensureCellularDHCP round already waits 30 s, so 15 s
+	// avoids killing a just-reconnected adapter without delaying genuine stuck-
+	// DHCP recovery by minutes.
+	stuckDHCPPostReconnectGrace = 15 * time.Second
+
+	// Consecutive AT command timeouts before tearing down a still-present USB
+	// AT bridge (prevents a single cold-boot slow command from triggering a
+	// spurious detach/reopen cycle).
+	usbATTimeoutsBeforeDetach = 2
 
 	// Signal recovery escalation limits.
 	signalRecoveryMaxReboots     = 2
@@ -22,6 +30,36 @@ const (
 	signalRecoveryRadioCycleGap  = 15 * time.Minute
 	signalRecoveryMinUnlockGrace = 20 * time.Second
 )
+
+type usbATErrorAction int
+
+const (
+	usbATActionIgnore usbATErrorAction = iota
+	usbATActionCountTimeout
+	usbATActionDetach
+)
+
+// classifyUSBATError decides whether an AT transport error means the device is
+// physically gone (detach immediately) or timed out (require consecutive
+// timeouts before detaching so a single cold-boot slow response does not reset
+// usbATOpenedAt and delay DHCP recovery).
+func classifyUSBATError(err error, prevTimeouts int, devicePresent bool) (usbATErrorAction, int) {
+	if err == nil {
+		return usbATActionIgnore, 0
+	}
+	text := strings.ToUpper(err.Error())
+	if strings.Contains(text, "NO_DEVICE") || strings.Contains(text, "NOT_FOUND") {
+		return usbATActionDetach, 0
+	}
+	if strings.Contains(text, "USB AT COMMAND TIMED OUT") {
+		next := prevTimeouts + 1
+		if !devicePresent || next >= usbATTimeoutsBeforeDetach {
+			return usbATActionDetach, next
+		}
+		return usbATActionCountTimeout, next
+	}
+	return usbATActionIgnore, prevTimeouts
+}
 
 type usbStaticStatus struct {
 	IMEI     string
@@ -317,7 +355,7 @@ func (a *app) handleSystemWake() {
 		a.usbATMu.Unlock()
 		_ = a.ensureUSBAT()
 	}
-	go a.ensureCellularDHCP()
+	go a.ensureCellularDHCPNonBlocking()
 	if a.proxyGuard != nil {
 		a.proxyGuard.triggerWakeCheck()
 	}
