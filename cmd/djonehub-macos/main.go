@@ -35,6 +35,7 @@ import (
 	"github.com/iniwex5/vohive/internal/modem"
 	"github.com/iniwex5/vohive/pkg/smscodec"
 	"go.bug.st/serial"
+	"go.bug.st/serial/enumerator"
 )
 
 //go:embed web/*
@@ -591,29 +592,155 @@ func newDemoApp() *app {
 }
 
 func discoverATPort() (string, error) {
-	ports, err := serial.GetPortsList()
-	if err != nil {
-		return "", fmt.Errorf("list serial ports: %w", err)
-	}
-	ports = filterCandidateATPorts(ports, runtime.GOOS)
-
-	sort.SliceStable(ports, func(i, j int) bool {
-		return portScore(ports[i]) > portScore(ports[j])
-	})
-	var attempted []string
-	for _, port := range ports {
-		attempted = append(attempted, port)
-		if _, err := modem.ProbeIMEICached(port, 2*time.Second); err == nil {
-			return port, nil
+	var ports []string
+	if detailed, err := enumerator.GetDetailedPortsList(); err == nil {
+		ports = filterCandidateATPortDetails(detailed, runtime.GOOS)
+	} else {
+		log.Printf("detailed serial port enumeration failed, falling back to name filter: %v", err)
+		rawPorts, listErr := serial.GetPortsList()
+		if listErr != nil {
+			return "", fmt.Errorf("list serial ports: %w", listErr)
 		}
+		ports = filterCandidateATPorts(rawPorts, runtime.GOOS)
 	}
-	if len(attempted) == 0 {
-		if runtime.GOOS == "windows" {
+	return discoverATPortWith(
+		ports,
+		runtime.GOOS,
+		2*time.Second,
+		4*time.Second,
+		8*time.Second,
+		modem.ProbeIMEICached,
+	)
+}
+
+func discoverATPortWith(
+	ports []string,
+	goos string,
+	probeTimeout time.Duration,
+	perPortCeiling time.Duration,
+	totalBudget time.Duration,
+	probe func(string, time.Duration) (string, error),
+) (string, error) {
+	candidates := append([]string(nil), ports...)
+	sort.SliceStable(candidates, func(i, j int) bool {
+		return portScore(candidates[i]) > portScore(candidates[j])
+	})
+	if len(candidates) == 0 {
+		if goos == "windows" {
 			return "", errors.New("no Windows COM ports found; install the module serial driver or pass -port COMx explicitly")
 		}
 		return "", errors.New("no Quectel/DJI USB serial ports found; pass -port /dev/cu.* explicitly")
 	}
+	if perPortCeiling <= 0 {
+		perPortCeiling = probeTimeout + 2*time.Second
+	}
+	deadline := time.Time{}
+	if totalBudget > 0 {
+		deadline = time.Now().Add(totalBudget)
+	}
+	var attempted []string
+	for _, port := range candidates {
+		wait := perPortCeiling
+		if !deadline.IsZero() {
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				log.Printf("AT serial discovery budget (%s) exhausted after probing %s", totalBudget, strings.Join(attempted, ", "))
+				break
+			}
+			if remaining < wait {
+				wait = remaining
+			}
+		}
+		attempted = append(attempted, port)
+		if probeATPortBounded(port, probeTimeout, wait, probe) {
+			return port, nil
+		}
+	}
 	return "", fmt.Errorf("no AT-capable port found among %s", strings.Join(attempted, ", "))
+}
+
+func probeATPortBounded(
+	port string,
+	probeTimeout time.Duration,
+	hardWait time.Duration,
+	probe func(string, time.Duration) (string, error),
+) bool {
+	type probeResult struct {
+		err error
+	}
+	done := make(chan probeResult, 1)
+	go func() {
+		_, err := probe(port, probeTimeout)
+		done <- probeResult{err: err}
+	}()
+	timer := time.NewTimer(hardWait)
+	defer timer.Stop()
+	select {
+	case res := <-done:
+		return res.err == nil
+	case <-timer.C:
+		log.Printf("AT serial probe hung on %s after %s; skipping", port, hardWait.Round(time.Millisecond))
+		return false
+	}
+}
+
+func hasModemSerialHint(text string) bool {
+	lower := strings.ToLower(strings.TrimSpace(text))
+	return strings.Contains(lower, "quectel") ||
+		strings.Contains(lower, "dji") ||
+		strings.Contains(lower, "baiwang")
+}
+
+func isSupportedSerialUSBIdentity(vidHex, pidHex string) bool {
+	parseHex := func(raw string) (int, bool) {
+		trimmed := strings.TrimSpace(raw)
+		trimmed = strings.TrimPrefix(strings.TrimPrefix(trimmed, "0x"), "0X")
+		if trimmed == "" {
+			return 0, false
+		}
+		v, err := strconv.ParseUint(trimmed, 16, 16)
+		if err != nil {
+			return 0, false
+		}
+		return int(v), true
+	}
+	vid, okVID := parseHex(vidHex)
+	pid, okPID := parseHex(pidHex)
+	if !okVID || !okPID {
+		return false
+	}
+	return isSupportedUSBModuleIdentity(vid, pid) || vid == quectelUSBVendorID
+}
+
+func filterCandidateATPortDetails(ports []*enumerator.PortDetails, goos string) []string {
+	filtered := make([]string, 0, len(ports))
+	for _, port := range ports {
+		if port == nil {
+			continue
+		}
+		name := strings.ToLower(strings.TrimSpace(port.Name))
+		if name == "" {
+			continue
+		}
+		if goos == "darwin" && strings.HasPrefix(name, "/dev/tty.") {
+			// On macOS, /dev/tty.* dial-in devices duplicate /dev/cu.* and can
+			// block waiting for carrier detect during startup probing.
+			continue
+		}
+		if goos == "windows" && !strings.HasPrefix(name, "com") {
+			continue
+		}
+		if port.IsUSB {
+			if isSupportedSerialUSBIdentity(port.VID, port.PID) {
+				filtered = append(filtered, port.Name)
+			}
+			continue
+		}
+		if hasModemSerialHint(name) || hasModemSerialHint(port.Product) {
+			filtered = append(filtered, port.Name)
+		}
+	}
+	return filtered
 }
 
 func filterCandidateATPorts(ports []string, goos string) []string {
@@ -629,16 +756,24 @@ func filterCandidateATPorts(ports []string, goos string) []string {
 			}
 			continue
 		}
-		if goos == "darwin" && strings.HasPrefix(name, "/dev/tty.") {
-			// On macOS, /dev/tty.* dial-in devices duplicate /dev/cu.* and can
-			// block waiting for carrier detect during startup probing.
+		if goos == "darwin" {
+			if strings.HasPrefix(name, "/dev/tty.") {
+				// On macOS, /dev/tty.* dial-in devices duplicate /dev/cu.* and can
+				// block waiting for carrier detect during startup probing.
+				continue
+			}
+			// Without USB VID/PID metadata on macOS, never blindly probe generic
+			// /dev/cu.usbmodem* or /dev/cu.wchusbserial* ports: embedded USB-JTAG
+			// / UART boards (e.g. ESP32) can wedge inside kernel close(fd).
+			if hasModemSerialHint(name) {
+				filtered = append(filtered, port)
+			}
 			continue
 		}
 		if strings.Contains(name, "usbmodem") ||
 			strings.Contains(name, "usbserial") ||
 			strings.Contains(name, "wchusbserial") ||
-			strings.Contains(name, "quectel") ||
-			strings.Contains(name, "dji") {
+			hasModemSerialHint(name) {
 			filtered = append(filtered, port)
 		}
 	}

@@ -1,6 +1,13 @@
 package main
 
-import "testing"
+import (
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"go.bug.st/serial/enumerator"
+)
 
 func TestPortScore(t *testing.T) {
 	tests := []struct {
@@ -29,14 +36,112 @@ func TestFilterCandidateATPorts(t *testing.T) {
 		t.Fatalf("Windows ports = %v, want [COM3 COM12]", windows)
 	}
 
+	// Fallback name-only filtering on macOS must never blindly probe generic
+	// /dev/cu.usbmodem* or /dev/cu.wchusbserial* ports (e.g. ESP32 USB-JTAG
+	// debug boards), which can wedge inside kernel close(fd).
 	darwin := filterCandidateATPorts([]string{
 		"/dev/cu.Bluetooth-Incoming-Port",
-		"/dev/cu.usbmodem2101",
-		"/dev/tty.usbmodem2101",
+		"/dev/cu.usbmodem11101",
+		"/dev/cu.wchusbserial1420",
+		"/dev/tty.usbmodem11101",
+		"/dev/tty.Quectel-AT",
 		"/dev/cu.Quectel-AT",
+		"/dev/cu.DJI-Modem",
 	}, "darwin")
-	if len(darwin) != 2 || darwin[0] != "/dev/cu.usbmodem2101" || darwin[1] != "/dev/cu.Quectel-AT" {
-		t.Fatalf("Darwin ports = %v", darwin)
+	if len(darwin) != 2 || darwin[0] != "/dev/cu.Quectel-AT" || darwin[1] != "/dev/cu.DJI-Modem" {
+		t.Fatalf("Darwin fallback ports = %v, want [/dev/cu.Quectel-AT /dev/cu.DJI-Modem]", darwin)
+	}
+}
+
+func TestFilterCandidateATPortDetailsRejectsNonModemUSB(t *testing.T) {
+	details := []*enumerator.PortDetails{
+		{Name: "/dev/cu.debug-console", IsUSB: false},
+		{Name: "/dev/cu.Bluetooth-Incoming-Port", IsUSB: false},
+		{Name: "/dev/cu.usbmodem11101", IsUSB: true, VID: "303A", PID: "1001"},    // Espressif ESP32 USB-Serial-JTAG
+		{Name: "/dev/cu.wchusbserial1420", IsUSB: true, VID: "1A86", PID: "7523"}, // WCH CH340
+		{Name: "/dev/cu.usbserial-1420", IsUSB: true, VID: "0403", PID: "6001"},   // FTDI
+		{Name: "/dev/tty.usbmodem2101", IsUSB: true, VID: "2C7C", PID: "0125"},    // dial-in duplicate must be skipped
+		{Name: "/dev/cu.usbmodem2101", IsUSB: true, VID: "2C7C", PID: "0125"},     // Quectel EG25-G
+		{Name: "/dev/cu.usbmodem2102", IsUSB: true, VID: "2c7c", PID: "0800"},     // Other Quectel modem
+		{Name: "/dev/cu.usbmodem3001", IsUSB: true, VID: "2CA3", PID: "4006"},     // DJI / Baiwang
+		{Name: "/dev/cu.usbmodem3002", IsUSB: true, VID: "2CA3", PID: "9999"},     // Non-modem DJI USB device
+		{Name: "/dev/cu.Quectel-AT", IsUSB: false},
+	}
+
+	got := filterCandidateATPortDetails(details, "darwin")
+	want := []string{
+		"/dev/cu.usbmodem2101",
+		"/dev/cu.usbmodem2102",
+		"/dev/cu.usbmodem3001",
+		"/dev/cu.Quectel-AT",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("darwin detailed ports = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("darwin detailed ports[%d] = %q, want %q (all=%v)", i, got[i], want[i], got)
+		}
+	}
+
+	winDetails := []*enumerator.PortDetails{
+		{Name: "COM3", IsUSB: true, VID: "303A", PID: "1001"},
+		{Name: "COM5", IsUSB: true, VID: "2C7C", PID: "0125"},
+		{Name: "COM6", IsUSB: true, VID: "2CA3", PID: "4006"},
+		{Name: "COM1", IsUSB: false},
+		{Name: "COM8", IsUSB: false, Product: "Quectel USB AT Port"},
+	}
+	gotWin := filterCandidateATPortDetails(winDetails, "windows")
+	wantWin := []string{"COM5", "COM6", "COM8"}
+	if len(gotWin) != len(wantWin) {
+		t.Fatalf("windows detailed ports = %v, want %v", gotWin, wantWin)
+	}
+	for i := range wantWin {
+		if gotWin[i] != wantWin[i] {
+			t.Fatalf("windows detailed ports[%d] = %q, want %q (all=%v)", i, gotWin[i], wantWin[i], gotWin)
+		}
+	}
+}
+
+func TestDiscoverATPortBoundedDoesNotHangOnWedgedProbe(t *testing.T) {
+	releaseHung := make(chan struct{})
+	defer close(releaseHung)
+
+	var mu sync.Mutex
+	probed := make([]string, 0, 2)
+	start := time.Now()
+	port, err := discoverATPortWith(
+		[]string{"/dev/cu.usbmodem2101", "/dev/cu.usbmodem2102"},
+		"darwin",
+		50*time.Millisecond,
+		100*time.Millisecond,
+		400*time.Millisecond,
+		func(p string, _ time.Duration) (string, error) {
+			mu.Lock()
+			probed = append(probed, p)
+			mu.Unlock()
+			if p == "/dev/cu.usbmodem2101" {
+				<-releaseHung
+				return "", errors.New("wedged")
+			}
+			return "860000000000001", nil
+		},
+	)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("discoverATPortWith returned error: %v", err)
+	}
+	if port != "/dev/cu.usbmodem2102" {
+		t.Fatalf("port = %q, want /dev/cu.usbmodem2102", port)
+	}
+	if elapsed > 350*time.Millisecond {
+		t.Fatalf("discoverATPortWith took %v; expected bounded return after wedged probe", elapsed)
+	}
+	mu.Lock()
+	gotProbed := append([]string(nil), probed...)
+	mu.Unlock()
+	if len(gotProbed) != 2 || gotProbed[0] != "/dev/cu.usbmodem2101" || gotProbed[1] != "/dev/cu.usbmodem2102" {
+		t.Fatalf("probed = %v, want [/dev/cu.usbmodem2101 /dev/cu.usbmodem2102]", gotProbed)
 	}
 }
 

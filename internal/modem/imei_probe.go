@@ -73,7 +73,13 @@ func ProbeIMEI(atPort string, timeout time.Duration) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer p.Close()
+	defer func() {
+		// Discard pending TX/RX bytes before close(fd) so a silent USB CDC-ACM
+		// peer cannot wedge macOS ttyclose waiting for output drain.
+		_ = p.ResetOutputBuffer()
+		_ = p.ResetInputBuffer()
+		_ = p.Close()
+	}()
 
 	_ = p.SetReadTimeout(80 * time.Millisecond)
 
