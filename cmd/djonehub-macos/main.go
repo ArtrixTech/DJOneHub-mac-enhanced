@@ -2525,6 +2525,9 @@ type macNetworkService struct {
 }
 
 func discoverMacNetworkServices() ([]macNetworkService, error) {
+	if services, ok := discoverMacNetworkServicesNative(); ok {
+		return services, nil
+	}
 	out, err := exec.Command("/usr/sbin/networksetup", "-listnetworkserviceorder").CombinedOutput()
 	if err != nil {
 		return nil, fmt.Errorf("读取 macOS 网络服务失败: %s", strings.TrimSpace(string(out)))
@@ -3421,12 +3424,19 @@ func parsePDPAddresses(resp string) []string {
 }
 
 func discoverMacNetworkInterfaces() []macNetInterface {
+	if interfaces, ok := discoverMacNetworkInterfacesNative(); ok {
+		return interfaces
+	}
 	out, err := exec.Command("ifconfig").Output()
 	if err != nil {
 		return nil
 	}
+	return parseIfconfigInterfaces(string(out))
+}
+
+func parseIfconfigInterfaces(out string) []macNetInterface {
 	var interfaces []macNetInterface
-	for _, block := range splitIfconfigBlocks(string(out)) {
+	for _, block := range splitIfconfigBlocks(out) {
 		block = strings.TrimSpace(block)
 		if block == "" {
 			continue
@@ -3468,12 +3478,19 @@ func discoverMacNetworkInterfaces() []macNetInterface {
 }
 
 func discoverMacDefaultRoute() macDefaultRoute {
+	if route, ok := discoverMacDefaultRouteNative(); ok {
+		return route
+	}
 	out, err := exec.Command("route", "-n", "get", "default").Output()
 	if err != nil {
 		return macDefaultRoute{}
 	}
+	return parseMacDefaultRoute(string(out))
+}
+
+func parseMacDefaultRoute(out string) macDefaultRoute {
 	var route macDefaultRoute
-	for _, line := range strings.Split(string(out), "\n") {
+	for _, line := range strings.Split(out, "\n") {
 		line = strings.TrimSpace(line)
 		if strings.HasPrefix(line, "gateway:") {
 			route.Gateway = strings.TrimSpace(strings.TrimPrefix(line, "gateway:"))
@@ -3554,6 +3571,9 @@ func isUsableUSBTrafficInterface(item macNetInterface) bool {
 }
 
 func discoverMacInterfaceCounters() (map[string]networkByteCounters, error) {
+	if counters, ok := discoverMacInterfaceCountersNative(); ok {
+		return counters, nil
+	}
 	out, err := exec.Command("netstat", "-ibn").Output()
 	if err != nil {
 		return nil, err

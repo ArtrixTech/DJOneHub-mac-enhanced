@@ -155,6 +155,9 @@ type macHardwarePort struct {
 }
 
 func discoverMacHardwarePorts() []macHardwarePort {
+	if ports, ok := discoverMacHardwarePortsNative(); ok {
+		return ports
+	}
 	out, err := exec.Command("/usr/sbin/networksetup", "-listallhardwareports").Output()
 	if err != nil {
 		return nil
